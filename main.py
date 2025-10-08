@@ -11,17 +11,52 @@ from email.mime.multipart import MIMEMultipart
 from subprocess import Popen, PIPE
 from datetime import datetime, timedelta, timezone
 
+import shutil
+import json
+import io
+import logging
+
 # ---------------- CONFIG ----------------
 DB_PATH = "crm.sqlite3"
+# Default sendmail path for Unix-like systems; we'll detect if present.
 SENDMAIL_PATH = "/usr/sbin/sendmail"
+if not shutil.which(SENDMAIL_PATH):
+    SENDMAIL_PATH = None
 # ----------------------------------------
+
+# Basic logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 st.set_page_config("E-Mailer", layout="wide")
 st.title("📧 E-Mailer")
 st.caption("A simple app for campaign-based email sending.")
 
 
-# ---------------- DB (No Changes) ----------------
+# ---------------- Helpers ----------------
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def safe_rerun():
+    """
+    Try to call Streamlit's rerun. If unavailable in this Streamlit version,
+    fall back to setting a session token and showing an info message.
+    """
+    try:
+        if hasattr(st, "experimental_rerun"):
+            st.experimental_rerun()
+            return
+        # Some Streamlit installs might still support it under a different import; try anyway.
+        st.experimental_rerun()
+    except Exception:
+        try:
+            st.session_state["_rerun_token"] = str(uuid.uuid4())
+        except Exception:
+            pass
+        st.info("Changes saved — please refresh the page to see updates.")
+
+
+# ---------------- DB ----------------
 def get_conn():
     c = sqlite3.connect(DB_PATH, check_same_thread=False)
     c.row_factory = sqlite3.Row
@@ -64,12 +99,11 @@ def init_db(conn):
 conn = get_conn()
 init_db(conn)
 
-def now_iso():
-    return datetime.now(timezone.utc).isoformat()
 
-# ---------------- UTILS (No Changes) ----------------
+# ---------------- UTILS ----------------
 def render_template(template: str, data: dict):
     out = template or ""
+    # naive template replacement ({{col}})
     for k, v in data.items():
         out = out.replace("{{" + k + "}}", str(v))
     return out
@@ -77,21 +111,33 @@ def render_template(template: str, data: dict):
 def enqueue_campaign(campaign_id, df: pd.DataFrame):
     cur = conn.cursor()
     created_at = now_iso()
+    inserted = 0
     for _, row in df.iterrows():
         email_addr = str(row.get("email") or row.get("Email") or "").strip()
         if not email_addr:
             continue
         rid = str(uuid.uuid4())
+        # store row as JSON string
+        try:
+            row_json = row.dropna().to_dict()
+            row_json_str = json.dumps(row_json, default=str)
+        except Exception:
+            row_json_str = json.dumps({"email": email_addr})
         cur.execute("""INSERT INTO campaign_recipients
             (id,campaign_id,email,data,status,created_at)
             VALUES (?,?,?,?,?,?)""",
-            (rid, campaign_id, email_addr, row.to_json(), "queued", created_at))
+            (rid, campaign_id, email_addr, row_json_str, "queued", created_at))
+        inserted += 1
     conn.commit()
+    return inserted
 
-def get_sent_count_last_minute():
+def get_sent_count_last_minute(campaign_id=None):
     minute_ago = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
     cur = conn.cursor()
-    row = cur.execute("SELECT COUNT(*) as cnt FROM campaign_recipients WHERE sent_at > ?", (minute_ago,)).fetchone()
+    if campaign_id:
+        row = cur.execute("SELECT COUNT(*) as cnt FROM campaign_recipients WHERE sent_at > ? AND campaign_id = ?", (minute_ago, campaign_id)).fetchone()
+    else:
+        row = cur.execute("SELECT COUNT(*) as cnt FROM campaign_recipients WHERE sent_at > ?", (minute_ago,)).fetchone()
     return row["cnt"] if row else 0
 
 def get_campaign_sent_count(campaign_id):
@@ -99,26 +145,39 @@ def get_campaign_sent_count(campaign_id):
     row = cur.execute("SELECT COUNT(*) as cnt FROM campaign_recipients WHERE campaign_id=? AND status='sent'", (campaign_id,)).fetchone()
     return row["cnt"] if row else 0
 
-# ---------------- EMAIL SENDER (No Changes) ----------------
+
+# ---------------- EMAIL SENDER ----------------
 def try_send(method, smtp_conf, sender_name, sender_email, to_email, subject, body, is_html):
+    """Send using sendmail or SMTP. Returns (ok: bool, message: str)."""
     if method == "sendmail":
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = subject
-        msg["From"] = email.utils.formataddr((sender_name, sender_email))
-        msg["To"] = to_email
-        msg.attach(MIMEText(body, "html" if is_html else "plain"))
-        p = Popen([SENDMAIL_PATH, "-t", "-i"], stdin=PIPE)
-        p.communicate(msg.as_bytes())
-        return p.returncode == 0, f"sendmail code {p.returncode}"
+        if not SENDMAIL_PATH:
+            return False, "sendmail binary not found on this system"
+        try:
+            msg = MIMEMultipart("alternative")
+            msg["Subject"] = subject
+            msg["From"] = email.utils.formataddr((sender_name, sender_email))
+            msg["To"] = to_email
+            msg.attach(MIMEText(body, "html" if is_html else "plain"))
+            p = Popen([SENDMAIL_PATH, "-t", "-i"], stdin=PIPE)
+            p.communicate(msg.as_bytes())
+            return p.returncode == 0, f"sendmail code {p.returncode}"
+        except Exception as e:
+            logging.exception("sendmail failed")
+            return False, str(e)
     else:
         try:
-            s = smtplib.SMTP(smtp_conf["host"], smtp_conf["port"], timeout=30)
+            host = smtp_conf.get("host") or ""
+            port = int(smtp_conf.get("port") or 587)
+            s = smtplib.SMTP(host, port, timeout=30)
             s.ehlo()
-            if smtp_conf["port"] == 587:
-                s.starttls()
-                s.ehlo()
-            if smtp_conf["user"]:
-                s.login(smtp_conf["user"], smtp_conf["password"])
+            if port == 587:
+                try:
+                    s.starttls()
+                    s.ehlo()
+                except Exception:
+                    logging.warning("starttls failed or not supported by server")
+            if smtp_conf.get("user"):
+                s.login(smtp_conf.get("user"), smtp_conf.get("password"))
             msg = MIMEMultipart("alternative")
             msg["Subject"] = subject
             msg["From"] = email.utils.formataddr((sender_name, sender_email))
@@ -128,68 +187,119 @@ def try_send(method, smtp_conf, sender_name, sender_email, to_email, subject, bo
             s.quit()
             return True, "ok"
         except Exception as e:
+            logging.exception("smtp send failed")
             return False, str(e)
 
+
 def send_loop(campaign_id):
-    cur = conn.cursor()
+    """
+    Runs in a separate thread. Creates its own DB connection (SQLite is not safe
+    to share a single connection object across threads).
+    """
+    thread_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    thread_conn.row_factory = sqlite3.Row
+    cur = thread_conn.cursor()
+
     cam = cur.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
     if not cam:
+        thread_conn.close()
         return
 
+    # Use per-campaign values but keep them local to the thread
     rate_per_minute = int(cam["rate_per_minute"] or 60)
     max_per_campaign = int(cam["max_per_campaign"] or 0)
 
     smtp_conf = {
-        "host": cam["smtp_host"],
+        "host": cam["smtp_host"] or "",
         "port": int(cam["smtp_port"] or 587),
-        "user": cam["smtp_user"],
-        "password": cam["smtp_password"]
+        "user": cam["smtp_user"] or "",
+        "password": cam["smtp_password"] or ""
     }
 
     cur.execute("UPDATE campaigns SET status=? WHERE id=?", ("running", campaign_id))
-    conn.commit()
+    thread_conn.commit()
 
     try:
+        # simple per-campaign limiter: timestamps of last sends for this campaign
+        send_timestamps = []
+
         while True:
             status_row = cur.execute("SELECT status FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
             if not status_row or status_row["status"] != "running":
+                logging.info("Campaign not running anymore; exiting thread for %s", campaign_id)
                 break
 
-            sent_total = get_campaign_sent_count(campaign_id)
+            # enforce max per campaign
+            sent_total = cur.execute("SELECT COUNT(*) as cnt FROM campaign_recipients WHERE campaign_id=? AND status='sent'", (campaign_id,)).fetchone()["cnt"]
             if max_per_campaign > 0 and sent_total >= max_per_campaign:
                 cur.execute("UPDATE campaigns SET status=? WHERE id=?", ("paused", campaign_id))
-                conn.commit()
+                thread_conn.commit()
+                logging.info("Max per campaign reached; pausing campaign %s", campaign_id)
                 break
 
-            sent_last_min = get_sent_count_last_minute()
-            if sent_last_min >= rate_per_minute:
-                time.sleep(2)
+            # prune timestamps older than 60 seconds
+            now_ts = datetime.now(timezone.utc).timestamp()
+            send_timestamps = [t for t in send_timestamps if now_ts - t < 60.0]
+            if len(send_timestamps) >= rate_per_minute:
+                time.sleep(0.5)
                 continue
 
+            # fetch next queued recipient for this campaign
             row = cur.execute("SELECT * FROM campaign_recipients WHERE campaign_id=? AND status='queued' ORDER BY created_at LIMIT 1", (campaign_id,)).fetchone()
             if not row:
                 cur.execute("UPDATE campaigns SET status=? WHERE id=?", ("completed", campaign_id))
-                conn.commit()
+                thread_conn.commit()
+                logging.info("No queued recipients; completing campaign %s", campaign_id)
                 break
 
-            data = pd.read_json(row["data"], typ='series').to_dict() if row["data"] else {}
+            # parse recipient data (row["data"] may be a JSON string)
+            try:
+                if row["data"]:
+                    if isinstance(row["data"], str):
+                        parsed = json.loads(row["data"])
+                    else:
+                        parsed = row["data"]
+                    if isinstance(parsed, dict):
+                        data = parsed
+                    else:
+                        data = pd.read_json(io.StringIO(json.dumps(parsed)), typ="series").to_dict()
+                else:
+                    data = {}
+            except Exception:
+                logging.exception("failed to parse row data; falling back")
+                data = {"email": row["email"]}
+
             data.setdefault("email", row["email"])
+
             subject = render_template(cam["subject_template"], data)
             body = render_template(cam["body_template"], data)
+
             ok, err = try_send(cam["method"], smtp_conf, cam["sender_name"], cam["sender_email"], row["email"], subject, body, bool(cam["is_html"]))
 
             cur.execute("UPDATE campaign_recipients SET status=?, last_error=?, sent_at=? WHERE id=?",
-                        ("sent" if ok else "failed", "" if ok else err, now_iso(), row["id"]))
-            conn.commit()
-            time.sleep(max(0.1, 60.0 / rate_per_minute))
+                        ("sent" if ok else "failed", "" if ok else str(err), now_iso(), row["id"]))
+            thread_conn.commit()
+
+            if ok:
+                send_timestamps.append(now_ts)
+            else:
+                # small sleep on failure to avoid tight-looping on SMTP errors
+                time.sleep(1.0)
+
+            # pacing — keep rate roughly under rate_per_minute
+            time.sleep(max(0.05, 60.0 / max(1, rate_per_minute)))
+
     finally:
-        cur.execute("SELECT status FROM campaigns WHERE id=?", (campaign_id,))
-        s = cur.fetchone()
+        # On exit, if campaign still marked running, set to paused
+        s = cur.execute("SELECT status FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
         if s and s["status"] == "running":
             cur.execute("UPDATE campaigns SET status=? WHERE id=?", ("paused", campaign_id))
-            conn.commit()
+            thread_conn.commit()
+        thread_conn.close()
+        logging.info("Send loop exited for campaign %s", campaign_id)
 
-# ---------------- UI (Improved) ----------------
+
+# ---------------- UI ----------------
 def render_create_form():
     """Renders the form for creating a new campaign."""
     with st.form("campform"):
@@ -198,7 +308,12 @@ def render_create_form():
         name = c1.text_input("Campaign Name", value=f"Campaign {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}")
         sender_name = c2.text_input("Sender Name", value="Your Name")
         sender_email = c1.text_input("Sender Email", value="no-reply@yourdomain.com")
-        method = c2.selectbox("Sending Method", ["smtp", "sendmail"])
+
+        # If sendmail not available, only show SMTP as option
+        if SENDMAIL_PATH is None:
+            method = c2.selectbox("Sending Method", ["smtp"], help="sendmail not available on this system")
+        else:
+            method = c2.selectbox("Sending Method", ["smtp", "sendmail"])
 
         st.subheader("Email Template")
         subject_tmpl = st.text_input(
@@ -218,8 +333,8 @@ def render_create_form():
         c1, c2 = st.columns(2)
         max_per_campaign = c1.number_input("Max emails to send (0 for unlimited)", min_value=0, value=0)
         rate_per_minute = c2.number_input("Rate (emails per minute)", min_value=1, value=60)
-        
-        # --- UI IMPROVEMENT: Group SMTP settings in an expander ---
+
+        # SMTP settings grouped in an expander
         if method == "smtp":
             with st.expander("⚙️ Advanced SMTP Settings", expanded=True):
                 c1, c2 = st.columns(2)
@@ -229,7 +344,6 @@ def render_create_form():
                 smtp_password = c2.text_input("SMTP Password", type="password")
         else:
             smtp_host, smtp_port, smtp_user, smtp_password = "", 0, "", ""
-
 
         st.subheader("Recipients")
         uploaded_file = st.file_uploader(
@@ -246,7 +360,10 @@ def render_create_form():
             st.error("You must upload a recipients file.")
         else:
             try:
-                df = pd.read_csv(uploaded_file) if uploaded_file.name.endswith(".csv") else pd.read_excel(uploaded_file)
+                if uploaded_file.name.endswith(".csv"):
+                    df = pd.read_csv(uploaded_file)
+                else:
+                    df = pd.read_excel(uploaded_file)
                 if "email" not in df.columns and "Email" not in df.columns:
                     st.error("The uploaded file must include an 'email' or 'Email' column.")
                 else:
@@ -260,11 +377,14 @@ def render_create_form():
                          smtp_host, int(smtp_port), smtp_user, smtp_password,
                          int(max_per_campaign), int(rate_per_minute), "created", now_iso()))
                     conn.commit()
-                    enqueue_campaign(cam_id, df)
-                    st.success(f"Campaign '{name}' created with {len(df)} recipients. Go to the Dashboard to start it.")
+
+                    inserted = enqueue_campaign(cam_id, df)
+                    st.success(f"Campaign '{name}' created with {inserted} recipients. Go to the Dashboard to start it.")
                     st.balloons()
             except Exception as e:
+                logging.exception("Failed creating campaign")
                 st.error(f"An error occurred: {e}")
+
 
 def render_dashboard():
     """Renders the main dashboard with all campaigns."""
@@ -275,28 +395,29 @@ def render_dashboard():
         st.info("No campaigns found. Create one in the '➕ New Campaign' tab.")
         return
 
-    # --- UI IMPROVEMENT: Status filters ---
+    # Status filters
     status_filter = st.radio(
         "Filter by status:",
         ["All", "running", "paused", "completed", "stopped", "created"],
         horizontal=True
     )
-    
+
     for cam in cams:
         if status_filter != "All" and cam['status'] != status_filter:
             continue
 
-        # --- UI IMPROVEMENT: Use expander for each campaign ---
         with st.expander(f"{cam['name']} (Status: {cam['status'].upper()})", expanded=True):
             sent = cur.execute("SELECT COUNT(*) as cnt FROM campaign_recipients WHERE campaign_id=? AND status='sent'", (cam["id"],)).fetchone()["cnt"]
             failed = cur.execute("SELECT COUNT(*) as cnt FROM campaign_recipients WHERE campaign_id=? AND status='failed'", (cam["id"],)).fetchone()["cnt"]
             queued = cur.execute("SELECT COUNT(*) as cnt FROM campaign_recipients WHERE campaign_id=? AND status='queued'", (cam["id"],)).fetchone()["cnt"]
             total = sent + failed + queued
-            
-            # --- UI IMPROVEMENT: Visual progress bar and metrics ---
+
+            # Created timestamp
             st.write(f"Created on: {pd.to_datetime(cam['created_at']).strftime('%Y-%m-%d %H:%M:%S')}")
-            progress_value = (sent + failed) / total if total > 0 else 0
-            st.progress(progress_value, text=f"{sent + failed} / {total} Processed")
+            processed = sent + failed
+            progress_pct = int((processed / total) * 100) if total > 0 else 0
+            st.progress(progress_pct)
+            st.write(f"{processed} / {total} Processed ({progress_pct}%)")
 
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("📬 Queued", queued)
@@ -306,41 +427,41 @@ def render_dashboard():
 
             st.markdown("---")
 
-            # --- UI IMPROVEMENT: Action buttons in columns ---
             c1, c2, c3, c4 = st.columns([1, 1, 1, 3])
             if c1.button("▶️ Start", key=f"start_{cam['id']}", disabled=cam["status"] == "running"):
                 cur.execute("UPDATE campaigns SET status=? WHERE id=?", ("running", cam["id"]))
                 conn.commit()
                 t = threading.Thread(target=send_loop, args=(cam["id"],), daemon=True)
                 t.start()
-                st.toast(f"Starting campaign '{cam['name']}'...")
-                st.rerun()
+                st.success(f"Starting campaign '{cam['name']}'...")
+                safe_rerun()
 
             if c2.button("⏸️ Pause", key=f"pause_{cam['id']}", disabled=cam["status"] != "running"):
                 cur.execute("UPDATE campaigns SET status=? WHERE id=?", ("paused", cam["id"]))
                 conn.commit()
-                st.toast(f"Pausing campaign '{cam['name']}'.")
-                st.rerun()
+                st.info(f"Pausing campaign '{cam['name']}'.")
+                safe_rerun()
 
             if c3.button("⏹️ Stop", key=f"stop_{cam['id']}", disabled=cam["status"] in ["stopped", "completed"]):
                 cur.execute("UPDATE campaigns SET status=? WHERE id=?", ("stopped", cam["id"]))
-                # Mark remaining queued items as 'failed' to stop them from being picked up
-                cur.execute("UPDATE campaign_recipients SET status=? WHERE campaign_id=? AND status='queued'", ("failed", cam["id"]))
+                # prefer 'canceled' over 'failed' when stopping intentionally
+                cur.execute("UPDATE campaign_recipients SET status=? WHERE campaign_id=? AND status='queued'", ("canceled", cam["id"]))
                 conn.commit()
-                st.toast(f"Stopping campaign '{cam['name']}'.", icon="🛑")
-                st.rerun()
+                st.warning(f"Stopping campaign '{cam['name']}'.")
+                safe_rerun()
 
-            with st.container():
-                if st.toggle("Show recipient details", key=f"show_{cam['id']}"):
-                    recipients = cur.execute("SELECT email, status, last_error, sent_at FROM campaign_recipients WHERE campaign_id=?", (cam["id"],)).fetchall()
-                    if recipients:
-                        df = pd.DataFrame([dict(x) for x in recipients])
-                        st.dataframe(df, use_container_width=True)
-                    else:
-                        st.write("No recipients found for this campaign yet.")
+            # Show recipient details checkbox (replaces non-existent st.toggle)
+            if st.checkbox("Show recipient details", key=f"show_{cam['id']}"):
+                recipients = cur.execute("SELECT email, status, last_error, sent_at FROM campaign_recipients WHERE campaign_id=?", (cam["id"],)).fetchall()
+                if recipients:
+                    df = pd.DataFrame([dict(x) for x in recipients])
+                    # Use new width api
+                    st.dataframe(df, width="stretch")
+                else:
+                    st.write("No recipients found for this campaign yet.")
 
 
-# --- UI IMPROVEMENT: Use tabs for navigation ---
+# Tabs
 tab1, tab2 = st.tabs(["📊 Dashboard", "➕ New Campaign"])
 
 with tab1:
@@ -348,4 +469,3 @@ with tab1:
 
 with tab2:
     render_create_form()
-
